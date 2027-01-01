@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# test/contract-test — prove the `loom` adapter against a REAL ClickHouse Loom.
+#
+# Unlike test/adapter-test (which drives the stand-in index), this suite talks to a live
+# Loom — by default http://localhost:7777 — and checks that each of the adapter's four ops
+# answers with the shape the real deployment returns. It then checks the adapter's own
+# failure handling: a missing token, an unknown op and a dead server must each be a
+# non-zero exit.
+#
+# Every check prints `ok: <check>` or `FAIL: <check>`. The suite exits 0 when all pass and
+# 1 when any fails, so it can gate a release.
+#
+# The token: taken from $CLICKHOUSE_LOOM_TOKEN if set, otherwise from a file named by
+# $LOOM_TOKEN_FILE (default D:/hopecurrent/tools/tmp/loom-token.txt).
+#
+# Requires: bash, curl, jq.
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+LOOM="$ROOT/loom"
+
+PROG=$(basename "$0")
+
+# The real Loom this suite drives.
+export CLICKHOUSE_LOOM_URL=${CLICKHOUSE_LOOM_URL:-http://localhost:7777}
+
+# The bearer token, from the environment or from a file.
+TOKEN=${CLICKHOUSE_LOOM_TOKEN:-}
+TOKEN_FILE=${LOOM_TOKEN_FILE:-D:/hopecurrent/tools/tmp/loom-token.txt}
+if [ -z "$TOKEN" ]; then
+  [ -f "$TOKEN_FILE" ] || {
+    printf '%s: no token: %s is missing and CLICKHOUSE_LOOM_TOKEN is unset\n' "$PROG" "$TOKEN_FILE" >&2
+    exit 1
+  }
+  TOKEN=$(tr -d '\r\n' <"$TOKEN_FILE")
+fi
+[ -n "$TOKEN" ] || {
+  printf '%s: the token is empty\n' "$PROG" >&2
+  exit 1
+}
+export CLICKHOUSE_LOOM_TOKEN="$TOKEN"
+
+command -v curl >/dev/null 2>&1 || {
+  printf '%s: curl is not on PATH\n' "$PROG" >&2
+  exit 1
+}
+command -v jq >/dev/null 2>&1 || {
+  printf '%s: jq is not on PATH\n' "$PROG" >&2
+  exit 1
+}
+[ -x "$LOOM" ] || {
+  printf '%s: %s is not executable\n' "$PROG" "$LOOM" >&2
+  exit 1
+}
+
+fails=0
+checks=0
+ok() {
+  checks=$((checks + 1))
+  printf 'ok: %s\n' "$*"
+}
+fail() {
+  checks=$((checks + 1))
+  fails=$((fails + 1))
+  printf 'FAIL: %s\n' "$*"
+}
+
+# A scratch dir for the adapter's stderr. The shell does these redirects, so an MSYS path
+# is fine here; only a NATIVE program may not write to one (see the preflight below).
+SCRATCH=$(mktemp -d)
+trap 'rm -rf "$SCRATCH"' EXIT
+
+# loom_call <op> [args...] — run the adapter, leaving its stdout in OUT and its exit in RC.
+OUT=""
+RC=0
+loom_call() {
+  set +e
+  OUT=$("$LOOM" "$@" 2>"$SCRATCH/err")
+  RC=$?
+  set -e
+}
+
+# jget <jq-filter> — true when OUT holds JSON matching the filter.
+jget() { printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; }
+
+# ---- preflight --------------------------------------------------------------
+# If the real Loom is not answering, nothing below means anything, so stop with a
+# clear reason rather than emitting a wall of FAILs.
+
+# curl is a native program and cannot write the body to /dev/null under MSYS (it exits 23
+# even on a 200), so read the status from -w and throw the body away.
+code=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$CLICKHOUSE_LOOM_URL/" 2>/dev/null || true)
+if [ -n "$code" ] && [ "$code" != "000" ]; then
+  printf '%s: driving the real Loom at %s\n' "$PROG" "$CLICKHOUSE_LOOM_URL"
+else
+  printf '%s: the real Loom at %s is not answering; start it first\n' \
+    "$PROG" "$CLICKHOUSE_LOOM_URL" >&2
+  exit 1
+fi
+
+# ---- loom symbol ------------------------------------------------------------
+
+loom_call symbol size_of
+if [ "$RC" -ne 0 ]; then
+  fail "symbol size_of exits 0 (exited $RC: $(cat "$SCRATCH/err"))"
+elif jget '.definitions[0].symbol | type == "string" and contains("size_of")'; then
+  ok "symbol size_of has .definitions[0].symbol containing \"size_of\""
+else
+  fail "symbol size_of: .definitions[0].symbol missing or does not contain \"size_of\""
+fi
+
+# ---- loom impact ------------------------------------------------------------
+
+loom_call impact size_of
+if [ "$RC" -ne 0 ]; then
+  fail "impact size_of exits 0 (exited $RC: $(cat "$SCRATCH/err"))"
+else
+  if jget '.impacted_symbols | type == "array"'; then
+    ok "impact size_of has an .impacted_symbols array"
+  else
+    fail "impact size_of: .impacted_symbols is missing or not an array"
+  fi
+  if jget '.blast_radius_score | type == "number"'; then
+    ok "impact size_of has a .blast_radius_score number"
+  else
+    fail "impact size_of: .blast_radius_score is missing or not a number"
+  fi
+fi
+
+# ---- loom memories ----------------------------------------------------------
+
+loom_call memories "test/fake.rs"
+if [ "$RC" -ne 0 ]; then
+  fail "memories \"test/fake.rs\" exits 0 (exited $RC: $(cat "$SCRATCH/err"))"
+else
+  if jget '.total | type == "number"'; then
+    ok "memories has a .total number"
+  else
+    fail "memories: .total is missing or not a number"
+  fi
+  if jget '.hits | type == "array"'; then
+    ok "memories has a .hits array"
+  else
+    fail "memories: .hits is missing or not an array"
+  fi
+  if jget '.rendered | type == "string"'; then
+    ok "memories has a .rendered string"
+  else
+    fail "memories: .rendered is missing or not a string"
+  fi
+fi
+
+# ---- loom context-pack ------------------------------------------------------
+
+loom_call context-pack "rename size_of" 2000
+if [ "$RC" -ne 0 ]; then
+  fail "context-pack \"rename size_of\" 2000 exits 0 (exited $RC: $(cat "$SCRATCH/err"))"
+elif jget '.context | type == "string"'; then
+  ok "context-pack has a .context string"
+else
+  fail "context-pack: .context is missing or not a string"
+fi
+
+# ---- failure handling -------------------------------------------------------
+
+# A missing token must be a non-zero exit.
+set +e
+CLICKHOUSE_LOOM_TOKEN="" "$LOOM" memories "src/domain/lib.rs" >/dev/null 2>"$SCRATCH/err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  ok "a missing token exits non-zero (got $rc)"
+else
+  fail "a missing token should exit non-zero, got $rc"
+fi
+
+# An unknown op must be a non-zero exit.
+set +e
+"$LOOM" no-such-op >/dev/null 2>"$SCRATCH/err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  ok "an unknown op exits non-zero (got $rc)"
+else
+  fail "an unknown op should exit non-zero, got $rc"
+fi
+
+# A dead server must be a non-zero exit.
+set +e
+CLICKHOUSE_LOOM_URL="http://127.0.0.1:1" "$LOOM" context-pack "x" >/dev/null 2>"$SCRATCH/err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  ok "a dead server exits non-zero (got $rc)"
+else
+  fail "a dead server should exit non-zero, got $rc"
+fi
+
+# ---- verdict ----------------------------------------------------------------
+
+if [ "$fails" -eq 0 ]; then
+  printf '%s: all %d checks passed\n' "$PROG" "$checks"
+  exit 0
+fi
+printf '%s: %d of %d checks failed\n' "$PROG" "$fails" "$checks" >&2
+exit 1

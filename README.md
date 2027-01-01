@@ -129,6 +129,28 @@ Requires `bash`, `curl`, `jq` and `node`.
 ./test/adapter-test
 ```
 
+### Against the real Loom
+
+`test/adapter-test` uses a stand-in, so it proves the adapter's REQUEST shape without a
+server. `test/contract-test` proves the other half against a real one: it drives the adapter
+against a running ClickHouse Loom — by default `http://localhost:7777` — and checks that each
+of the four ops answers with the shape the deployment returns. `symbol` must have
+`.definitions[0].symbol`, `impact` an `.impacted_symbols` array and a `.blast_radius_score`
+number, `memories` a `.total` number, a `.hits` array and a `.rendered` string, and
+`context-pack` a `.context` string. It then checks the adapter's failure handling: a missing
+token, an unknown op and a dead server must each be a non-zero exit. Every check prints
+`ok: <check>` or `FAIL: <check>`, and the suite exits `0` only when every check passes.
+
+The token comes from `$CLICKHOUSE_LOOM_TOKEN`, or from a file named by `$LOOM_TOKEN_FILE`
+(default `D:/hopecurrent/tools/tmp/loom-token.txt`). The real Loom must be up; the suite
+reports that it is not and exits `1` rather than failing every check.
+
+Requires `bash`, `curl` and `jq`.
+
+```sh
+./test/contract-test
+```
+
 ## What is in here
 
 | path | what it is |
@@ -136,7 +158,8 @@ Requires `bash`, `curl`, `jq` and `node`.
 | `loom` | the adapter CLI |
 | `stand-in-index` | a Node.js server that mimics Loom's `POST /v1/<op>` API from the fixture |
 | `fixture/tiny/` | the small Rust codebase the stand-in answers from |
-| `test/adapter-test` | the adapter's own test |
+| `test/adapter-test` | the adapter's own test, against the stand-in |
+| `test/contract-test` | the suite that proves the adapter against a real Loom |
 
 ### The stand-in and its field names
 
