@@ -101,6 +101,51 @@ else
     || fail "memories has no memories array"
 fi
 
+# ---- loom symbol ------------------------------------------------------------
+
+set +e
+out=$("$LOOM" symbol "size_of" 2>/tmp/loom-sym.err)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  fail "symbol exited $rc: $(cat /tmp/loom-sym.err)"
+elif ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+  fail "symbol did not print JSON: $out"
+else
+  # The stand-in reads the real `name` field; a body that sent something else would be null here.
+  printf '%s' "$out" | jq -e '.name == "size_of"' >/dev/null 2>&1 \
+    && ok "symbol echoes the name sent" \
+    || fail "symbol did not echo the name (did the adapter send \\\`name\\\`?)"
+  printf '%s' "$out" | jq -e '.file == "src/domain/status.rs"' >/dev/null 2>&1 \
+    && ok "symbol returns the definition's file" \
+    || fail "symbol returned no file for size_of"
+  printf '%s' "$out" | jq -e '.kind == "fn"' >/dev/null 2>&1 \
+    && ok "symbol returns the declaration kind" \
+    || fail "symbol did not report kind fn"
+fi
+
+# ---- loom impact ------------------------------------------------------------
+
+set +e
+out=$("$LOOM" impact "size_of" 2>/tmp/loom-imp.err)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  fail "impact exited $rc: $(cat /tmp/loom-imp.err)"
+elif ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+  fail "impact did not print JSON: $out"
+else
+  printf '%s' "$out" | jq -e '.name == "size_of"' >/dev/null 2>&1 \
+    && ok "impact echoes the name sent" \
+    || fail "impact did not echo the name"
+  printf '%s' "$out" | jq -e '.callers | type == "array" and length > 0' >/dev/null 2>&1 \
+    && ok "impact returns callers" \
+    || fail "impact returned no callers"
+  printf '%s' "$out" | jq -e '.tests | index("tests/status.rs") != null' >/dev/null 2>&1 \
+    && ok "impact returns the test that names it" \
+    || fail "impact did not return tests/status.rs"
+fi
+
 # ---- failures ---------------------------------------------------------------
 
 # A missing token must be a clean exit 1.
