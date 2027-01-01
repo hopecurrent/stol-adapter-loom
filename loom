@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # loom — a thin CLI adapter to a ClickHouse Loom deployment.
 #
-# Two ops, both POST JSON to $CLICKHOUSE_LOOM_URL/v1/<op> with a bearer token and print the
-# JSON answer to stdout:
+# Four ops, each POSTing JSON to $CLICKHOUSE_LOOM_URL/v1/<op> with a bearer token and printing
+# the JSON answer to stdout:
 #
 #   loom context-pack <task> [token_budget]   the places and memories for a task
 #   loom memories <path>                       the memories kept against one path
+#   loom symbol <name>                         the definition of one symbol
+#   loom impact <name>                         the callers of a symbol, and its tests
 #
-# The real Loom requires org, namespace and agent on every body; this adapter always sends
-# them. It exits 0 on success and 1 on any failure, with the reason on stderr.
+# The real Loom reads org and namespace on every body; this adapter always sends them, plus
+# agent where the op takes one. It exits 0 on success and 1 on any failure, with the reason on
+# stderr.
 #
 # Requires: bash, curl, jq.
 set -eu
@@ -35,6 +38,8 @@ usage: loom <op> [args...]
 ops:
   context-pack <task> [token_budget]   the places and memories for a task
   memories <path>                      the memories kept against one path
+  symbol <name>                        the definition of one symbol
+  impact <name>                        the callers of a symbol, and its tests
 
 environment:
   CLICKHOUSE_LOOM_URL     the Loom base URL, e.g. http://localhost:7777 (required)
@@ -103,6 +108,26 @@ op_memories() {
   call "memory.for_file" "$body"
 }
 
+op_symbol() {
+  name=${1:-}
+  [ -n "$name" ] || die "symbol needs a name"
+  body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" \
+    --arg name "$name" \
+    '{org: $org, namespace: $ns, name: $name}')
+  call "code.symbol" "$body"
+}
+
+op_impact() {
+  name=${1:-}
+  [ -n "$name" ] || die "impact needs a name"
+  body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" \
+    --arg name "$name" \
+    '{org: $org, namespace: $ns, name: $name}')
+  call "code.impact" "$body"
+}
+
 require_tools
 require_env
 
@@ -112,6 +137,8 @@ shift 2>/dev/null || true
 case "$op" in
   context-pack) op_context_pack "$@" ;;
   memories) op_memories "$@" ;;
+  symbol) op_symbol "$@" ;;
+  impact) op_impact "$@" ;;
   -h | --help | help) usage ;;
   '') usage ;;
   *) die "no such op: $op (try --help)" ;;

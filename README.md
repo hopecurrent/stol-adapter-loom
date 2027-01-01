@@ -4,12 +4,12 @@ A thin CLI adapter that lets a stol weave (or anything else) reach a ClickHouse 
 deployment over HTTP — and the stand-in index and fixture used to test it without one.
 
 Thread Flow's design has five nouns, and an **adapter** is how an app reaches outside
-itself. This repo is the Loom-side adapter for the design loop: two Loom ops, wrapped in one
+itself. This repo is the Loom-side adapter for the design loop: four Loom ops, wrapped in one
 shell script, with the request shape the real deployment expects.
 
 The name is `stol-adapter-loom` because the caller is `stol`. The script it ships is `loom`.
 
-## The two ops
+## The four ops
 
 `loom` speaks to `$CLICKHOUSE_LOOM_URL/v1/<op>` and prints the JSON answer to stdout.
 
@@ -43,7 +43,35 @@ POSTs to `/v1/memory.for_file`:
   "path": "src/domain/lib.rs" }
 ```
 
-Both ops exit `0` and print the JSON answer on success. Any failure — a missing variable, a
+### `loom symbol <name>`
+
+The definition of one symbol in the code index.
+
+```sh
+loom symbol size_of
+```
+
+POSTs to `/v1/code.symbol`:
+
+```json
+{ "org": "hopecurrent", "namespace": "engineering", "name": "size_of" }
+```
+
+### `loom impact <name>`
+
+The callers of a symbol, and the tests that name it.
+
+```sh
+loom impact size_of
+```
+
+POSTs to `/v1/code.impact`:
+
+```json
+{ "org": "hopecurrent", "namespace": "engineering", "name": "size_of" }
+```
+
+Each op exits `0` and prints the JSON answer on success. Any failure — a missing variable, a
 non-Loom URL, a server that is down, an HTTP error, a body that is not JSON — exits `1` and
 writes the reason to stderr.
 
@@ -54,13 +82,14 @@ writes the reason to stderr.
 | `CLICKHOUSE_LOOM_URL` | the Loom base URL, e.g. `http://localhost:7777` (required) |
 | `CLICKHOUSE_LOOM_TOKEN` | the bearer token for that Loom (required) |
 
-The adapter sends `Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN` on every call, and always
-sends `org`, `namespace` and `agent` in the body (`hopecurrent` / `engineering` /
-`design-loop`). Those three are fixed in the script.
+The adapter sends `Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN` on every call. Every body
+carries `org` and `namespace` (`hopecurrent` / `engineering`); `context-pack` and `memories`
+also carry `agent` (`design-loop`). Those are fixed in the script.
 
 **Token scope.** The token needs read access to the Loom code index (for
-`code.context_pack`) and to memories (for `memory.for_file`), within the
-`hopecurrent` / `engineering` namespace. Both ops are reads, so no write scope is required.
+`code.context_pack`, `code.symbol` and `code.impact`) and to memories (for
+`memory.for_file`), within the `hopecurrent` / `engineering` namespace. Every op is a read,
+so no write scope is required.
 Which scope names a given deployment grants is a property of that deployment; this adapter
 only presents the token as a bearer and does not check scopes.
 
@@ -90,7 +119,7 @@ loom context-pack "rename size_of" 2000
 ## Test
 
 `test/adapter-test` starts the stand-in index on a random free port, points the adapter at
-it with a dummy token, and calls both ops. It checks each answers with JSON of the expected
+it with a dummy token, and calls all four ops. It checks each answers with JSON of the expected
 shape and exits `0`, that a missing token is refused, and that a dead server is refused with
 a reason on stderr. The stand-in must be running for the test — the test starts it itself.
 
@@ -120,10 +149,10 @@ curl -s -X POST localhost:7788/v1/code.symbol -d '{"name":"size_of"}'
 ```
 
 The real Loom names the budget `token_budget` and the file `path`, and wants `org`,
-`namespace` and `agent` on every call. This stand-in **enforces those real names** on the
-two ops the adapter uses, so an adapter that copies the older `budget` and `file` names is
-refused (`{"error":"missing token_budget"}`) rather than silently answered — which is what
-makes `test/adapter-test` able to prove the adapter sends the right fields.
+`namespace` and `agent` on every call. This stand-in **enforces those real names** on
+`code.context_pack` and `memory.for_file`, so an adapter that copies the older `budget` and
+`file` names is refused (`{"error":"missing token_budget"}`) rather than silently answered —
+which is what makes `test/adapter-test` able to prove the adapter sends the right fields.
 
 The stand-in and `fixture/tiny/` were copied from `weave-is-it-too-big` (`test/stand-in-index`
 and `test/fixture/tiny`) when this repo was cut. The originals stay there until this repo is
