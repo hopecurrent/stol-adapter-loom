@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# loom — a thin CLI adapter to a ClickHouse Loom deployment.
+#
+# Two ops, both POST JSON to $CLICKHOUSE_LOOM_URL/v1/<op> with a bearer token and print the
+# JSON answer to stdout:
+#
+#   loom context-pack <task> [token_budget]   the places and memories for a task
+#   loom memories <path>                       the memories kept against one path
+#
+# The real Loom requires org, namespace and agent on every body; this adapter always sends
+# them. It exits 0 on success and 1 on any failure, with the reason on stderr.
+#
+# Requires: bash, curl, jq.
+set -eu
+
+PROG=$(basename "$0")
+
+# The org, namespace and agent every Loom call is made as. Fixed for this adapter.
+ORG=hopecurrent
+NAMESPACE=engineering
+AGENT=design-loop
+
+# The timeout, in seconds, for one request.
+TIMEOUT=30
+
+die() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: loom <op> [args...]
+
+ops:
+  context-pack <task> [token_budget]   the places and memories for a task
+  memories <path>                      the memories kept against one path
+
+environment:
+  CLICKHOUSE_LOOM_URL     the Loom base URL, e.g. http://localhost:7777 (required)
+  CLICKHOUSE_LOOM_TOKEN   the bearer token for that Loom (required)
+EOF
+  exit 1
+}
+
+require_env() {
+  [ -n "${CLICKHOUSE_LOOM_URL:-}" ] || die "CLICKHOUSE_LOOM_URL is not set"
+  [ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || die "CLICKHOUSE_LOOM_TOKEN is not set"
+}
+
+require_tools() {
+  command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+  command -v jq >/dev/null 2>&1 || die "jq is not on PATH"
+}
+
+# call <op> <json-body> — POST the body, print the JSON answer, exit 1 on any failure.
+call() {
+  op=$1
+  body=$2
+  url="${CLICKHOUSE_LOOM_URL%/}/v1/$op"
+
+  # curl is a native program here and cannot write to an MSYS path, so keep the answer in a
+  # shell variable: the trailing line curl appends with -w is the HTTP status.
+  out=$(curl -sS -m "$TIMEOUT" -w $'\n%{http_code}' \
+    -X POST "$url" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$body") || die "could not reach Loom at $url (is the server up?)"
+
+  http=${out##*$'\n'}
+  resp=${out%$'\n'*}
+
+  printf '%s\n' "$resp" | jq . >/dev/null 2>&1 || die "Loom answered HTTP $http with no JSON: $resp"
+  case "$http" in
+    2*) ;;
+    *) die "Loom answered HTTP $http: $resp" ;;
+  esac
+
+  printf '%s\n' "$resp"
+}
+
+op_context_pack() {
+  task=${1:-}
+  budget=${2:-2000}
+  [ -n "$task" ] || die "context-pack needs a task"
+  case "$budget" in
+    '' | *[!0-9]*) die "token_budget must be a whole number, got '$budget'" ;;
+  esac
+  body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+    --arg task "$task" --argjson budget "$budget" \
+    '{org: $org, namespace: $ns, agent: $agent, task: $task, token_budget: $budget}')
+  call "code.context_pack" "$body"
+}
+
+op_memories() {
+  path=${1:-}
+  [ -n "$path" ] || die "memories needs a path"
+  body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+    --arg path "$path" \
+    '{org: $org, namespace: $ns, agent: $agent, path: $path}')
+  call "memory.for_file" "$body"
+}
+
+require_tools
+require_env
+
+op=${1:-}
+shift 2>/dev/null || true
+
+case "$op" in
+  context-pack) op_context_pack "$@" ;;
+  memories) op_memories "$@" ;;
+  -h | --help | help) usage ;;
+  '') usage ;;
+  *) die "no such op: $op (try --help)" ;;
+esac

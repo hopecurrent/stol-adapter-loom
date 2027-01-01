@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# test/adapter-test — prove the `loom` adapter against the stand-in index.
+#
+# Starts the stand-in index on a random free port, points the adapter at it with a dummy
+# token, and calls both ops. Checks each answers with JSON of the expected shape and exit 0.
+#
+# Requires: bash, curl, jq, node.
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+LOOM="$ROOT/loom"
+STANDIN="$ROOT/stand-in-index"
+
+# node is a native program: it cannot resolve an MSYS path like /d/... — hand it a
+# D:/... path.
+if command -v cygpath >/dev/null 2>&1; then
+  STANDIN=$(cygpath -m "$STANDIN")
+fi
+
+PROG=$(basename "$0")
+fails=0
+
+say() { printf '%s\n' "$*"; }
+fail() {
+  printf '%s: FAIL: %s\n' "$PROG" "$*" >&2
+  fails=$((fails + 1))
+}
+ok() { printf '%s: ok: %s\n' "$PROG" "$*"; }
+
+command -v node >/dev/null 2>&1 || { printf '%s: node is not on PATH\n' "$PROG" >&2; exit 1; }
+command -v jq >/dev/null 2>&1 || { printf '%s: jq is not on PATH\n' "$PROG" >&2; exit 1; }
+command -v curl >/dev/null 2>&1 || { printf '%s: curl is not on PATH\n' "$PROG" >&2; exit 1; }
+[ -x "$LOOM" ] || { printf '%s: %s is not executable\n' "$PROG" "$LOOM" >&2; exit 1; }
+
+# A random free port, handed to us by the OS.
+PORT=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();})')
+
+export CLICKHOUSE_LOOM_URL="http://127.0.0.1:$PORT"
+export CLICKHOUSE_LOOM_TOKEN="dummy-token"
+
+node "$STANDIN" --port "$PORT" >/dev/null 2>&1 &
+SERVER_PID=$!
+cleanup() { kill "$SERVER_PID" 2>/dev/null || true; }
+trap cleanup EXIT
+
+# Wait for the stand-in to answer, up to ~10s.
+ready=0
+for _ in $(seq 1 100); do
+  if curl -s -m 1 "http://127.0.0.1:$PORT/v1/code.symbol" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+[ "$ready" = 1 ] || { printf '%s: the stand-in never came up on port %s\n' "$PROG" "$PORT" >&2; exit 1; }
+say "$PROG: stand-in up on $CLICKHOUSE_LOOM_URL"
+
+# ---- loom context-pack ------------------------------------------------------
+
+set +e
+out=$("$LOOM" context-pack "rename size_of" 2000 2>/tmp/loom-ctx.err)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  fail "context-pack exited $rc: $(cat /tmp/loom-ctx.err)"
+elif ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+  fail "context-pack did not print JSON: $out"
+else
+  printf '%s' "$out" | jq -e '.task == "rename size_of"' >/dev/null 2>&1 \
+    && ok "context-pack echoes the task" \
+    || fail "context-pack .task is not the task sent"
+  printf '%s' "$out" | jq -e '.places | type == "array" and length > 0' >/dev/null 2>&1 \
+    && ok "context-pack returns places" \
+    || fail "context-pack returned no places"
+  printf '%s' "$out" | jq -e '.memories | type == "array"' >/dev/null 2>&1 \
+    && ok "context-pack returns a memories array" \
+    || fail "context-pack has no memories array"
+  printf '%s' "$out" | jq -e '.tokens_used | type == "number"' >/dev/null 2>&1 \
+    && ok "context-pack reports tokens_used" \
+    || fail "context-pack has no tokens_used number"
+fi
+
+# ---- loom memories ----------------------------------------------------------
+
+set +e
+out=$("$LOOM" memories "src/domain/lib.rs" 2>/tmp/loom-mem.err)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  fail "memories exited $rc: $(cat /tmp/loom-mem.err)"
+elif ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+  fail "memories did not print JSON: $out"
+else
+  # The stand-in reads the real `path` field; if the adapter had sent `file`, this would be null.
+  printf '%s' "$out" | jq -e '.file == "src/domain/lib.rs"' >/dev/null 2>&1 \
+    && ok "memories echoes the path sent" \
+    || fail "memories did not echo the path (did the adapter send \`path\`?)"
+  printf '%s' "$out" | jq -e '.memories | type == "array"' >/dev/null 2>&1 \
+    && ok "memories returns a memories array" \
+    || fail "memories has no memories array"
+fi
+
+# ---- failures ---------------------------------------------------------------
+
+# A missing token must be a clean exit 1.
+set +e
+CLICKHOUSE_LOOM_TOKEN="" "$LOOM" memories "src/domain/lib.rs" >/dev/null 2>/tmp/loom-env.err
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && ok "refuses with no token" || fail "expected exit 1 with no token, got $rc"
+
+# A dead server must be a clean exit 1 with a message on stderr.
+set +e
+CLICKHOUSE_LOOM_URL="http://127.0.0.1:1" "$LOOM" context-pack "x" >/dev/null 2>/tmp/loom-down.err
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && ok "refuses when the server is down" || fail "expected exit 1 when down, got $rc"
+[ -s /tmp/loom-down.err ] && ok "writes a reason to stderr when down" || fail "wrote nothing to stderr when down"
+
+# ---- verdict ----------------------------------------------------------------
+
+if [ "$fails" -eq 0 ]; then
+  say "$PROG: all checks passed"
+  exit 0
+fi
+printf '%s: %d check(s) failed\n' "$PROG" "$fails" >&2
+exit 1
