@@ -3,6 +3,10 @@
 A thin CLI adapter that lets a stol weave (or anything else) reach a ClickHouse Loom
 deployment over HTTP — and the stand-in index and fixture used to test it without one.
 
+It also ships `tools/stol-mcp-server.py`, an MCP server that lets a Hermes session post a record to
+a running weave and read it back with a tool call, instead of `curl` over a terminal. See "The stol
+MCP server" below.
+
 Thread Flow's design has five nouns, and an **adapter** is how an app reaches outside
 itself. This repo is the Loom-side adapter for the design loop: four Loom ops, wrapped in one
 shell script, with the request shape the real deployment expects.
@@ -116,6 +120,76 @@ export CLICKHOUSE_LOOM_TOKEN=…
 loom context-pack "rename size_of" 2000
 ```
 
+## The stol MCP server
+
+`tools/stol-mcp-server.py` is a small MCP server that wraps a running weave's record API, so a
+Hermes session reaches a weave with a tool call instead of `curl` over a terminal. It speaks the
+MCP stdio transport, which is what Hermes launches.
+
+| tool | what it does | returns |
+|---|---|---|
+| `stol_put(port, record)` | `POST http://127.0.0.1:port/records` | the id the stol assigned, and the HTTP status |
+| `stol_read(port, record_id)` | `GET http://127.0.0.1:port/records/record_id` | `state`, `record`, `since` |
+
+A weave is one `stol` on one port, so both tools take the port. `stol_put` takes any JSON object
+as the record; the stol assigns its own id and keeps the sender's object under `record.id`.
+`stol_read` is the poll: a stol pushes nothing, so a session reads the record back until its state
+rests (`finished`, `returned`, `failed` or `forwarded`).
+
+### The token
+
+When the weave wants a token, the tools read it from the environment variable the threading's
+token field names, which is `STOL_TOKEN` unless the caller names another, or from a `token`
+argument passed on the call. Set the variable in the environment Hermes gives the server (below),
+or pass `token` per call. A weave started with no token variable set needs neither.
+
+### Install
+
+Requires the `mcp` Python SDK:
+
+```sh
+python -m pip install mcp
+# or, isolated:
+uv venv --python 3.12 .venv && uv pip install --python .venv mcp
+```
+
+Run it directly to check it starts:
+
+```sh
+python tools/stol-mcp-server.py
+```
+
+### Add it to Hermes
+
+Register the server once, pointing `--command` at the Python that has `mcp` and `--args` at the
+server script. `--env` sets the token variable the tools read.
+
+```sh
+hermes mcp add stol \
+  --command /path/to/python \
+  --args /path/to/stol-adapter-loom/tools/stol-mcp-server.py \
+  --env STOL_TOKEN=whatever-the-weave-wants
+```
+
+Hermes adds the tools in a NEW session, not the one that added them. Confirm the connection with:
+
+```sh
+hermes mcp test stol      # probes the connection
+hermes mcp list           # shows the server and its tools
+```
+
+Then a session calls them like any other tool:
+
+```text
+stol_put(port=4288, record={"id": "a-record", "goes-to": ["ask-a-model"]})
+-> {"id": "1", "status": 200}
+stol_read(port=4288, record_id="1")
+-> {"state": "finished", "record": {...}, "since": "..."}
+```
+
+A session that reaches Hermes's connections UI instead can add the same server with the
+`manage_connections` tool.
+
 ## Test
 
 `test/adapter-test` starts the stand-in index on a random free port, points the adapter at
@@ -127,6 +201,21 @@ Requires `bash`, `curl`, `jq` and `node`.
 
 ```sh
 ./test/adapter-test
+```
+
+`test/mcp-test` proves the MCP server's two tools the same way: it starts `test/mock-weave.py`
+(a stand-in weave answering `POST /records` and `GET /records/<id>`) on a random free port,
+connects the server to it in process, and calls `stol_put` then `stol_read`. It checks the tools
+are listed, that a put returns the id the weave assigned and HTTP 200, that a read returns the
+state, record and since, that the token is honoured (from `STOL_TOKEN`, and passed per call) and
+refused when absent, and that a dead weave is refused with a reason on stderr. The mock weave is
+started by the test itself.
+
+Requires `bash`, `curl`, `jq`, and a Python 3 with the `mcp` SDK. Point `STOL_MCP_PYTHON` at that
+interpreter, or put it at `./.venv` (`Scripts/python.exe` on Windows, `bin/python` elsewhere).
+
+```sh
+./test/mcp-test
 ```
 
 ### Against the real Loom
@@ -160,6 +249,10 @@ Requires `bash`, `curl` and `jq`.
 | `fixture/tiny/` | the small Rust codebase the stand-in answers from |
 | `test/adapter-test` | the adapter's own test, against the stand-in |
 | `test/contract-test` | the suite that proves the adapter against a real Loom |
+| `tools/stol-mcp-server.py` | the MCP server: `stol_put` and `stol_read` |
+| `test/mcp-test` | the MCP server's own test, against the mock weave |
+| `test/mock-weave.py` | a stand-in weave answering `POST /records` and `GET /records/<id>` |
+| `test/mcp-call.py` | the helper that drives the MCP server's tools from `mcp-test` |
 
 ### The stand-in and its field names
 
